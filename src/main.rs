@@ -1,3 +1,163 @@
+use axum::{
+    body::Body,
+    extract::{Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    env,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::net::TcpListener;
+use tower_http::cors::{Any, CorsLayer};
+
+const DEFAULT_MODEL: &str = "s2.1-pro-free";
+const DEFAULT_REFERENCE_ID: &str = "67777936f5f843788ac654cd1f6dbf33";
+const FISH_TTS_URL: &str = "https://api.fish.audio/v1/tts";
+
+#[derive(Clone)]
+struct AppState {
+    http: reqwest::Client,
+    fish_api_key: String,
+    capri_token: String,
+    reference_id: String,
+    max_text_length: usize,
+    speaks_per_minute: usize,
+    rate_state: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
+}
+
+#[derive(Deserialize)]
+struct TtsRequest {
+    text: String,
+    reference_id: Option<String>,
+    format: Option<String>,
+    sample_rate: Option<u32>,
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+fn json_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({"error": message}))).into_response()
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(value) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(token) = value.strip_prefix("Bearer ") {
+            return Some(token.trim().to_string());
+        }
+    }
+    headers
+        .get("x-capri-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_string())
+}
+
+async fn authenticate(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if state.capri_token.is_empty() {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "CAPRI_SERVER_TOKEN is not configured");
+    }
+
+    let supplied = bearer_token(request.headers());
+    let valid = supplied
+        .as_deref()
+        .map(|token| token == state.capri_token)
+        .unwrap_or(false);
+
+    if !valid {
+        return json_error(StatusCode::UNAUTHORIZED, "Invalid or missing Capri token");
+    }
+
+    next.run(request).await
+}
+
+fn check_rate_limit(state: &AppState) -> bool {
+    let now = Instant::now();
+    let mut guard = match state.rate_state.lock() {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let history = guard.entry("global".to_string()).or_default();
+    history.retain(|instant| now.duration_since(*instant) < Duration::from_secs(60));
+    if history.len() >= state.speaks_per_minute {
+        return false;
+    }
+    history.push(now);
+    true
+}
+
+async fn health(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "status": "online",
+        "service": "capri-voice",
+        "capri_compatible": true,
+        "model": DEFAULT_MODEL,
+        "format": "wav",
+        "sample_rate": 24000,
+        "fish_api_key_configured": !state.fish_api_key.is_empty(),
+        "capri_token_configured": !state.capri_token.is_empty()
+    }))
+}
+
+async fn root() -> Json<Value> {
+    Json(json!({
+        "name": "Capri Voice Server",
+        "status": "online",
+        "endpoints": ["/health", "/v1/tts", "/voices", "/speak"]
+    }))
+}
+
+async fn voices(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "voices": [{
+            "id": state.reference_id,
+            "name": "Capri voice",
+            "provider": "Fish Audio"
+        }]
+    }))
+}
+
+async fn tts(
+    State(state): State<AppState>,
+    Json(payload): Json<TtsRequest>,
+) -> Response {
+    let text = payload.text.trim();
+    if text.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Text cannot be empty");
+    }
+    if text.len() > state.max_text_length {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Text is too long");
+    }
+    if !check_rate_limit(&state) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "Too many requests. Please wait a minute.");
+    }
+    if state.fish_api_key.is_empty() {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "FISH_API_KEY is not configured");
+    }
+
+    let requested_format = payload.format.as_deref().unwrap_or("wav");
+    if requested_format != "wav" {
+        return json_error(StatusCode::BAD_REQUEST, "Only WAV output is supported by this Capri endpoint");
+    }
+    let sample_rate = payload.sample_rate.unwrap_or(24000);
+    let reference_id = payload
+        .reference_id
+        .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| state.reference_id.clone());
 
     let request_body = json!({
@@ -126,3 +286,7 @@ async fn main() {
         .await
         .expect("Failed to bind server port");
     println!("Capri Voice Server listening on {address}");
+    if let Err(error) = axum::serve(listener, app).await {
+        eprintln!("Server error: {error}");
+    }
+}
