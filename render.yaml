@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: capri-voice
+    runtime: rust
+    plan: free
+    buildCommand: cargo build --release
+    startCommand: ./target/release/capri-voice-server
+    healthCheckPath: /health
+    envVars:
+      - key: FISH_API_KEY
+        sync: false
+      - key: CAPRI_SERVER_TOKEN
+        sync: false
+      - key: MAX_TEXT_LENGTH
+        value: "5000"
+      - key: SPEAKS_PER_MINUTE
+        value: "10"
