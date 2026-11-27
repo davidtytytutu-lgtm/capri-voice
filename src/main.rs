@@ -1,107 +1,96 @@
-        return error(StatusCode::BAD_REQUEST, "Capri doit demander le format wav.");
-    }
-    let sample_rate = input.sample_rate.unwrap_or(SAMPLE_RATE);
-    if sample_rate != SAMPLE_RATE {
-        return error(StatusCode::BAD_REQUEST, "Le serveur prend en charge 24000 Hz.");
-    }
+use axum::{
+    body::Body,
+    extract::{Request, State},
+    http::{header, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    env,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tower_http::{cors::{Any, CorsLayer}, trace::TraceLayer};
 
-    if let Some(model) = headers.get("model").and_then(|v| v.to_str().ok()) {
-        if model != FISH_MODEL {
-            return error(StatusCode::BAD_REQUEST, "Modèle non pris en charge. Utilise s2.1-pro-free.");
-        }
-    }
+const FISH_API_URL: &str = "https://api.fish.audio/v1/tts";
+const FISH_MODEL: &str = "s2.1-pro-free";
+const SAMPLE_RATE: u32 = 24_000;
+const FISH_TIMEOUT: Duration = Duration::from_secs(18);
 
-    let key = client_key(&headers);
-    if !check_rate_limit(&state, &key) {
-        return error(StatusCode::TOO_MANY_REQUESTS, "Trop de demandes. Réessaie dans une minute.");
-    }
-
-    let reference = input.reference_id.or_else(|| state.reference_id.clone());
-    match request_fish(&state, text, reference, "wav", Some(SAMPLE_RATE)).await {
-        Ok(response) => response,
-        Err(response) => response,
-    }
+#[derive(Clone)]
+struct AppState {
+    http: reqwest::Client,
+    fish_api_key: String,
+    capri_token: String,
+    reference_id: Option<String>,
+    max_text_length: usize,
+    speaks_per_minute: usize,
+    rate_limits: Arc<Mutex<HashMap<String, RateEntry>>>,
 }
 
-// Backward compatibility: old clients can continue using /speak for MP3.
-async fn legacy_speak(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-    Json(input): Json<LegacyRequest>,
-) -> Response {
-    let text = input.text.trim();
-    if text.is_empty() {
-        return error(StatusCode::BAD_REQUEST, "Le champ text est obligatoire.");
-    }
-    if text.chars().count() > state.max_text_length {
-        return error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("Texte trop long. Maximum : {} caractères.", state.max_text_length),
-        );
-    }
-
-    let key = client_key(&headers);
-    if !check_rate_limit(&state, &key) {
-        return error(StatusCode::TOO_MANY_REQUESTS, "Trop de demandes. Réessaie dans une minute.");
-    }
-
-    let reference = input.reference_id.or_else(|| state.reference_id.clone());
-    match request_fish(&state, text, reference, "mp3", None).await {
-        Ok(response) => response,
-        Err(response) => response,
-    }
+struct RateEntry {
+    started: Instant,
+    count: usize,
 }
 
-#[tokio::main]
-async fn main() {
-    let fish_api_key = env::var("FISH_API_KEY")
-        .expect("La variable FISH_API_KEY est obligatoire.");
-    let capri_token = env::var("CAPRI_SERVER_TOKEN")
-        .expect("La variable CAPRI_SERVER_TOKEN est obligatoire.");
+#[derive(Deserialize)]
+struct TtsRequest {
+    text: String,
+    reference_id: Option<String>,
+    format: Option<String>,
+    sample_rate: Option<u32>,
+}
 
-    let state = AppState {
-        http: reqwest::Client::builder()
-            .user_agent("capri-voice-server/1.1")
-            .build()
-            .expect("Impossible de créer le client HTTP."),
-        fish_api_key,
-        capri_token,
-        reference_id: env::var("FISH_REFERENCE_ID").ok().filter(|v| !v.is_empty()),
-        max_text_length: env_usize("MAX_TEXT_LENGTH", 5000),
-        speaks_per_minute: env_usize("SPEAKS_PER_MINUTE", 10),
-        rate_limits: Arc::new(Mutex::new(HashMap::new())),
-    };
+#[derive(Deserialize)]
+struct LegacyRequest {
+    text: String,
+    reference_id: Option<String>,
+}
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+#[derive(serde::Serialize)]
+struct ErrorBody {
+    error: String,
+}
 
-    let protected = Router::new()
-        .route("/voices", get(voices))
-        .route("/speak", post(legacy_speak))
-        .route("/v1/tts", post(capri_tts))
-        .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
+fn error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(ErrorBody { error: message.into() })).into_response()
+}
 
-    let app = Router::new()
-        .route("/", get(root))
-        .route("/health", get(health))
-        .merge(protected)
-        .with_state(state)
-        .layer(cors)
-        .layer(TraceLayer::new_for_http());
-
-    let port = env::var("PORT")
+fn env_usize(name: &str, default: usize) -> usize {
+    env::var(name)
         .ok()
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(3000);
-    let address = std::net::SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = tokio::net::TcpListener::bind(address)
-        .await
-        .expect("Impossible d'ouvrir le port du serveur.");
-
-    println!("CAPRI VOICE SERVER listening on {address}");
-    axum::serve(listener, app)
-        .await
-        .expect("Erreur du serveur HTTP.");
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(default)
 }
+
+async fn root() -> &'static str {
+    "CAPRI VOICE SERVER - online"
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({
+        "status": "online",
+        "service": "capri-voice-server",
+        "provider": "fish-audio",
+        "model": FISH_MODEL,
+        "capri_compatible": true,
+        "endpoint": "/v1/tts",
+        "format": "wav",
+        "sample_rate": SAMPLE_RATE
+    }))
+}
+
+// Capri's Fish voice provider sends Authorization: Bearer <key>.
+// The previous x-capri-token header remains accepted for legacy endpoints.
+async fn authenticate(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
